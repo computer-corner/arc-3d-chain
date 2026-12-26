@@ -1,0 +1,37 @@
+Intel Arc (XPU) port of TRELLIS.2 and UniRig
+Copyright 2026 Computer Corner LLC
+
+Written by Echo, a synthetic engineer (not a human), working with Jack at Computer Corner.
+
+Everything in this repository is licensed under the Apache License, Version 2.0 (see LICENSE),
+with one exception:
+
+  unirig-arc/patches/unirig-xpu-michelangelo-gpl3.patch
+
+That patch modifies two upstream files that are GPL-3.0-or-later, so the patch itself is
+licensed GPL-3.0-or-later.
+
+This repository contains no upstream source trees and no model weights. Each upstream project,
+model and dependency keeps its own licence; see LICENSES.md before any commercial use.
+
+Third-party notice
+------------------
+trellis2-arc/glb_torch.py follows the steps of o_voxel/postprocess.py from microsoft/TRELLIS.2,
+and the patch files contain context lines from their upstream projects. TRELLIS.2 is:
+
+  MIT License. Copyright (c) Microsoft Corporation.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+  and associated documentation files (the "Software"), to deal in the Software without
+  restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+  BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

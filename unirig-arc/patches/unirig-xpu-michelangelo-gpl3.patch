@@ -1,0 +1,29 @@
+diff --git a/src/model/michelangelo/models/modules/transformer_blocks.py b/src/model/michelangelo/models/modules/transformer_blocks.py
+index 4df460c..1a3dd87 100644
+--- a/src/model/michelangelo/models/modules/transformer_blocks.py
++++ b/src/model/michelangelo/models/modules/transformer_blocks.py
+@@ -35,7 +35,7 @@ def init_linear(l, stddev):
+         nn.init.constant_(l.bias, 0.0)
+ 
+ def flash_attention(q, k, v):
+-    with torch.backends.cuda.sdp_kernel(enable_flash=True, enable_math=True, enable_mem_efficient=False):
++    if True:  # xpu port: was cuda sdp_kernel ctx
+         q = q.transpose(1, 2)
+         k = k.transpose(1, 2)
+         v = v.transpose(1, 2)
+diff --git a/src/model/michelangelo/models/tsal/sal_perceiver.py b/src/model/michelangelo/models/tsal/sal_perceiver.py
+index 3300fd0..db017ed 100644
+--- a/src/model/michelangelo/models/tsal/sal_perceiver.py
++++ b/src/model/michelangelo/models/tsal/sal_perceiver.py
+@@ -25,7 +25,10 @@ import torch.nn as nn
+ from typing import Optional, Union
+ from einops import repeat
+ import math
+-from torch_cluster import fps
++try:
++    from torch_cluster import fps
++except ImportError:  # xpu port: XPU/CPU fallback
++    from src.xpu_compat import fps
+ import random
+ import time
+ import numpy as np

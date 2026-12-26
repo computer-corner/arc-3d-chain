@@ -1,0 +1,115 @@
+diff --git a/flex_gemm/kernels/__init__.py b/flex_gemm/kernels/__init__.py
+index 5d58678..22e5277 100644
+--- a/flex_gemm/kernels/__init__.py
++++ b/flex_gemm/kernels/__init__.py
+@@ -1,2 +1,5 @@
+-from . import triton
++try:
++    from . import triton
++except Exception as _e:   # [xpu port] no autotune table for this GPU; explicit_gemm path does not use triton kernels
++    import types; triton = types.SimpleNamespace(_err=_e)
+ from . import cuda
+diff --git a/flex_gemm/kernels/cuda/__init__.py b/flex_gemm/kernels/cuda/__init__.py
+new file mode 100644
+index 0000000..0eadda1
+--- /dev/null
++++ b/flex_gemm/kernels/cuda/__init__.py
+@@ -0,0 +1,3 @@
++# [xpu port] pure-torch stand-in for the compiled flex_gemm CUDA ext (only what TRELLIS.2 inference uses)
++from xpu_hash import insert_3d_idx_as_val as hashmap_insert_3d_idx_as_val, lookup_3d as hashmap_lookup_3d
++def __getattr__(n): raise NotImplementedError(f"flex_gemm.kernels.cuda.{n} has no XPU/torch port")
+diff --git a/flex_gemm/ops/grid_sample/grid_sample.py b/flex_gemm/ops/grid_sample/grid_sample.py
+index 41db3ee..e02569f 100644
+--- a/flex_gemm/ops/grid_sample/grid_sample.py
++++ b/flex_gemm/ops/grid_sample/grid_sample.py
+@@ -209,4 +209,7 @@ def grid_sample_3d(
+     Returns:
+         torch.Tensor: A [B, L, C] tensor containing the sampled features
+     """
++    if not feats.is_cuda:   # [xpu port] pure-torch path
++        from .grid_sample_torch import grid_sample_3d_torch
++        return grid_sample_3d_torch(feats, coords, shape, grid, mode)
+     return GridSample3dFunction.apply(feats, coords, shape, grid, mode)
+diff --git a/flex_gemm/ops/spconv/submanifold_conv3d.py b/flex_gemm/ops/spconv/submanifold_conv3d.py
+index 5e20012..1d60e20 100644
+--- a/flex_gemm/ops/spconv/submanifold_conv3d.py
++++ b/flex_gemm/ops/spconv/submanifold_conv3d.py
+@@ -1,3 +1,4 @@
++import os
+ from typing import *
+ import torch
+ from torch.autograd import Function
+@@ -53,6 +54,8 @@ class SubMConv3dFunction(Function):
+         assert coords.is_contiguous(), "Coords should be contiguous"
+         assert coords.dtype in [torch.int32], "Unsupported coords dtype. Expect int32"
+         N, C, W, H, D = shape
++        if spconv.ALGORITHM in (Algorithm.EXPLICIT_GEMM, Algorithm.IMPLICIT_GEMM, Algorithm.IMPLICIT_GEMM_SPLITK) and not coords.is_cuda:   # [xpu port] torch neighbour map (also feeds the Triton implicit-GEMM kernel)
++            return SubMConv3dFunction._compute_neighbor_cache_torch(coords, shape, kernel_size, dilation)
+         
+         hashmap_keys, hashmap_vals = utils.init_hashmap(shape, int(spconv.HASHMAP_RATIO * coords.shape[0]), coords.device)
+ 
+@@ -129,19 +132,21 @@ class SubMConv3dFunction(Function):
+             indexing='ij'
+         )
+         offset = torch.stack(offset, dim=-1).reshape(-1, 3).int().to(coords.device)
+-        neighbor_coords = coords.unsqueeze(1).repeat(1, kernel_size[0] * kernel_size[1] * kernel_size[2], 1)
+-        neighbor_coords[:, :, -3:] += offset.unsqueeze(0)                                    # [N, kernel_vol, 4]
+-        neighbor_coords = neighbor_coords.reshape(-1, 4)                                    # [N * kernel_vol, 4]
+-        neighbor_valid = (neighbor_coords[:, 1] >= 0) & (neighbor_coords[:, 1] < W) & \
+-                         (neighbor_coords[:, 2] >= 0) & (neighbor_coords[:, 2] < H) & \
+-                         (neighbor_coords[:, 3] >= 0) & (neighbor_coords[:, 3] < D)
+-        neighbor_keys = (neighbor_coords * M[None]).sum(dim=-1)
+-        neighbor_search_indices = torch.searchsorted(sorted_keys, neighbor_keys)
+-        neighbor_search_indices = torch.clamp(neighbor_search_indices, 0, sorted_keys.shape[0] - 1)
+-        neighbor_valid &= sorted_keys[neighbor_search_indices] == neighbor_keys
+-        neighbor_indices = torch.full((L * kernel_size[0] * kernel_size[1] * kernel_size[2],), 0xffffffff, dtype=torch.long, device=coords.device)
+-        neighbor_indices[neighbor_valid] = indices[neighbor_search_indices[neighbor_valid]]
+-        return SubMConv3dNeighborCache(**{'neighbor_map': neighbor_indices.reshape(L, -1).to(torch.uint32)})
++        # [xpu port] CHUNKED over voxels: the unchunked version built ~6 [N*27] temporaries at once (~25 GB at 20M
++        # voxels; on Windows that silently spills into shared system RAM and the GPU sits idle). Same math, bounded memory.
++        KV = kernel_size[0] * kernel_size[1] * kernel_size[2]
++        neighbor_indices = torch.full((L, KV), -1, dtype=torch.int32, device=coords.device)   # int32, -1 = missing (was int64/0xffffffff)
++        CH = int(os.environ.get("FG_NB_CHUNK", "1048576"))
++        for s0 in range(0, L, CH):
++            nc = coords[s0:s0+CH].unsqueeze(1).repeat(1, KV, 1)
++            nc[:, :, -3:] += offset.unsqueeze(0); nc = nc.reshape(-1, 4)
++            ok = (nc[:, 1] >= 0) & (nc[:, 1] < W) & (nc[:, 2] >= 0) & (nc[:, 2] < H) & (nc[:, 3] >= 0) & (nc[:, 3] < D)
++            nk = (nc * M[None]).sum(dim=-1); del nc
++            si = torch.searchsorted(sorted_keys, nk).clamp_(0, sorted_keys.shape[0] - 1)
++            ok &= sorted_keys[si] == nk; del nk
++            blk = neighbor_indices[s0:s0+CH].view(-1); blk[ok] = indices[si[ok]].int(); del si, ok
++        if os.environ.get("MEMLOG")=="1" and hasattr(torch,"xpu") and torch.xpu.is_available(): print(f"MEMLOG   nbmap N={L} kv={KV} {neighbor_indices.numel()*4/2**30:.2f}GB dtype={neighbor_indices.dtype} dev={neighbor_indices.device} xpu_held {torch.xpu.memory_allocated()/2**30:.2f}GB", flush=True)
++        return SubMConv3dNeighborCache(**{'neighbor_map': neighbor_indices})
+         
+     @staticmethod
+     def _sparse_submanifold_conv_forward(
+@@ -159,17 +164,19 @@ class SubMConv3dFunction(Function):
+             neighbor_map = neighbor_cache['neighbor_map']
+             
+             # im2col
+-            im2col = torch.zeros((N * V, Ci), device=feats.device, dtype=feats.dtype)
+-            mask = neighbor_map.view(-1) != 0xffffffff
+-            im2col[mask] = feats[neighbor_map.view(-1).long()[mask]]
+-            im2col = im2col.view(N, V * Ci)
+-            
+-            # addmm
++            # [xpu port] chunked im2col to bound GPU memory (same math)
+             weight = weight.view(Co, V * Ci).transpose(0, 1)
+-            if bias is not None:
+-                output = torch.addmm(bias, im2col, weight)
+-            else:
+-                output = torch.mm(im2col, weight)
++            CH = int(os.environ.get("FG_CHUNK", "65536"))
++            nmap = neighbor_map   # used as cached (int32, -1 = missing); the old per-call .long() duplicated it every conv
++            MISS = -1 if nmap.dtype == torch.int32 else 0xffffffff
++            output = torch.empty((N, Co), device=feats.device, dtype=feats.dtype)
++            for s0 in range(0, N, CH):
++                nm = nmap[s0:s0+CH]; n = nm.shape[0]
++                im2col = torch.zeros((n * V, Ci), device=feats.device, dtype=feats.dtype)
++                flat = nm.reshape(-1); mask = flat != MISS
++                im2col[mask] = feats[flat[mask]]
++                im2col = im2col.view(n, V * Ci)
++                output[s0:s0+n] = torch.addmm(bias, im2col, weight) if bias is not None else torch.mm(im2col, weight)
+         
+         elif spconv.ALGORITHM == Algorithm.IMPLICIT_GEMM:
+             output = kernels.triton.sparse_submanifold_conv_fwd_implicit_gemm(

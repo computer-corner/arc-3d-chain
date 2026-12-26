@@ -1,0 +1,75 @@
+diff --git a/o-voxel/o_voxel/_C.py b/o-voxel/o_voxel/_C.py
+new file mode 100644
+index 0000000..d76b4b0
+--- /dev/null
++++ b/o-voxel/o_voxel/_C.py
+@@ -0,0 +1,3 @@
++# [xpu port] pure-torch stand-in for o_voxel's compiled _C (hashmap only; the rest is unused on the image->mesh path)
++from xpu_hash import insert_3d_idx_as_val as hashmap_insert_3d_idx_as_val_cuda, lookup_3d as hashmap_lookup_3d_cuda
++def __getattr__(n): raise NotImplementedError(f"o_voxel._C.{n} has no XPU/torch port")
+diff --git a/trellis2/models/sc_vaes/fdg_vae.py b/trellis2/models/sc_vaes/fdg_vae.py
+index 0209e69..4def367 100644
+--- a/trellis2/models/sc_vaes/fdg_vae.py
++++ b/trellis2/models/sc_vaes/fdg_vae.py
+@@ -100,11 +100,15 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
+             vertices = h.replace((1 + 2 * self.voxel_margin) * F.sigmoid(h.feats[..., 0:3]) - self.voxel_margin)
+             intersected = h.replace(h.feats[..., 3:6] > 0)
+             quad_lerp = h.replace(F.softplus(h.feats[..., 6:7]))
+-            mesh = [Mesh(*flexible_dual_grid_to_mesh(
+-                v.coords[:, 1:], v.feats, i.feats, q.feats,
+-                aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+-                grid_size=self.resolution,
+-                train=False
+-            )) for v, i, q in zip(vertices, intersected, quad_lerp)]
++            import os as _os
++            _cpu_n = int(_os.environ.get("T2_MESH_CPU_N", "12000000"))   # 26M-voxel extraction peaks ~8 GB on XPU -> do it on CPU
++            def _ext(v, i, q):
++                dev = v.feats.device; big = v.feats.shape[0] > _cpu_n
++                c, vf, inf, qf = (t.cpu() if big else t for t in (v.coords[:, 1:], v.feats.float(), i.feats, q.feats.float()))
++                if big:
++                    if hasattr(torch, "xpu") and torch.xpu.is_available(): torch.xpu.empty_cache()
++                vv, ff = flexible_dual_grid_to_mesh(c, vf, inf, qf, aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]], grid_size=self.resolution, train=False)
++                return Mesh(vv, ff) if big else Mesh(vv.to(dev), ff.to(dev))   # big: stays on CPU through tex decode, moved back in decode_latent
++            mesh = [_ext(v, i, q) for v, i, q in zip(vertices, intersected, quad_lerp)]
+             out_list[0] = mesh
+             return out_list[0] if len(out_list) == 1 else tuple(out_list)
+diff --git a/trellis2/pipelines/rembg/BiRefNet.py b/trellis2/pipelines/rembg/BiRefNet.py
+index c71a992..b63f0d6 100644
+--- a/trellis2/pipelines/rembg/BiRefNet.py
++++ b/trellis2/pipelines/rembg/BiRefNet.py
+@@ -30,7 +30,7 @@ class BiRefNet:
+         
+     def __call__(self, image: Image.Image) -> Image.Image:
+         image_size = image.size
+-        input_images = self.transform_image(image).unsqueeze(0).to("cuda")
++        input_images = self.transform_image(image).unsqueeze(0).to(next(self.model.parameters()).device)
+         # Prediction
+         with torch.no_grad():
+             preds = self.model(input_images)[-1].sigmoid().cpu()
+diff --git a/trellis2/pipelines/trellis2_image_to_3d.py b/trellis2/pipelines/trellis2_image_to_3d.py
+index a7b84b9..ea20b1a 100644
+--- a/trellis2/pipelines/trellis2_image_to_3d.py
++++ b/trellis2/pipelines/trellis2_image_to_3d.py
+@@ -332,7 +332,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
+             ], dim=1)
+             coords = quant_coords.unique(dim=0)
+             num_tokens = coords.shape[0]
+-            if num_tokens < max_num_tokens or hr_resolution == 1024:
++            _floor = int(__import__('os').environ.get('T2_HR_FLOOR', '1024'))   # let token cap reduce below 1024 (GPU memory)
++            if num_tokens < max_num_tokens or hr_resolution <= _floor:
+                 if hr_resolution != resolution:
+                     print(f"Due to the limited number of tokens, the resolution is reduced to {hr_resolution}.")
+                 break
+@@ -468,9 +469,12 @@ class Trellis2ImageTo3DPipeline(Pipeline):
+             resolution (int): The resolution of the output.
+         """
+         meshes, subs = self.decode_shape_slat(shape_slat, resolution)
++        if hasattr(torch, "xpu") and torch.xpu.is_available(): torch.xpu.empty_cache()
+         tex_voxels = self.decode_tex_slat(tex_slat, subs)
+         out_mesh = []
+         for m, v in zip(meshes, tex_voxels):
++            if m.vertices.device != v.feats.device:   # big mesh was extracted on CPU
++                m.vertices = m.vertices.to(v.feats.device); m.faces = m.faces.to(v.feats.device)
+             m.fill_holes()
+             out_mesh.append(
+                 MeshWithVoxel(

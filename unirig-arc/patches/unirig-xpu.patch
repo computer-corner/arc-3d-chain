@@ -1,0 +1,363 @@
+diff --git a/configs/model/unirig_ar_350m_1024_81920_float32.yaml b/configs/model/unirig_ar_350m_1024_81920_float32.yaml
+index 7b5a83e..a74f1a4 100644
+--- a/configs/model/unirig_ar_350m_1024_81920_float32.yaml
++++ b/configs/model/unirig_ar_350m_1024_81920_float32.yaml
+@@ -6,7 +6,7 @@ llm:
+   hidden_size: 1024
+   word_embed_proj_dim: 1024
+   do_layer_norm_before: True
+-  _attn_implementation: flash_attention_2
++  _attn_implementation: sdpa
+ 
+ mesh_encoder:
+   __target__: michelangelo_encoder
+diff --git a/configs/model/unirig_skin.yaml b/configs/model/unirig_skin.yaml
+index e13e1bb..ab1490f 100644
+--- a/configs/model/unirig_skin.yaml
++++ b/configs/model/unirig_skin.yaml
+@@ -27,6 +27,7 @@ mesh_encoder:
+   enable_qknorm: True
+   layer_norm: False
+   res_linear: True
++  enable_flash: False  # xpu port: no flash_attn on XPU
+ 
+ global_encoder:
+   __target__: michelangelo_encoder
+diff --git a/run.py b/run.py
+index ba04598..125786c 100644
+--- a/run.py
++++ b/run.py
+@@ -1,8 +1,10 @@
+ import argparse
+ import yaml
+ from box import Box
++import bpy  # xpu port: must load before torch or segfault
+ import os
+ import torch
++from box import Box as _Box; torch.serialization.add_safe_globals([_Box])  # xpu port: skin ckpt pickles a Box (official VAST-AI ckpt)
+ import lightning as L
+ from lightning.pytorch.callbacks import ModelCheckpoint, Callback
+ from lightning.pytorch.loggers import WandbLogger
+@@ -250,6 +252,14 @@ if __name__ == "__main__":
+             },
+         )
+         trainer_config['strategy'] = strategy
++    if os.environ.get("UNIRIG_XPU") == "1":  # xpu port: Intel XPU path
++        from xpu_accel import XPUAccelerator
++        from lightning.pytorch.strategies import SingleDeviceStrategy
++        trainer_config.pop("accelerator", None); trainer_config.pop("devices", None); trainer_config.pop("strategy", None)
++        trainer_config["precision"] = os.environ.get("UNIRIG_PREC", "32")
++        trainer_config["strategy"] = SingleDeviceStrategy(device=torch.device("xpu", 0), accelerator=XPUAccelerator())
++    if os.environ.get("UNIRIG_CPU") == "1":  # xpu port: CPU path for diagnosis (clean Python errors instead of GPU faults)
++        trainer_config.pop("strategy", None); trainer_config["accelerator"] = "cpu"; trainer_config["devices"] = 1; trainer_config["precision"] = "32"
+     trainer = L.Trainer(
+         callbacks=callbacks,
+         logger=logger,
+@@ -260,7 +270,7 @@ if __name__ == "__main__":
+         trainer.fit(system, datamodule=data, ckpt_path=resume_from_checkpoint)
+     elif mode == 'predict':
+         assert resume_from_checkpoint is not None, 'expect resume_from_checkpoint in task'
+-        trainer.predict(system, datamodule=data, ckpt_path=resume_from_checkpoint, return_predictions=False)
++        trainer.predict(system, datamodule=data, ckpt_path=resume_from_checkpoint, return_predictions=False, weights_only=False)  # xpu port: official VAST-AI ckpt, sha256 verified vs HF LFS
+     elif mode == 'validate':
+         trainer.validate(system, datamodule=data, ckpt_path=resume_from_checkpoint)
+     else:
+diff --git a/src/model/parse.py b/src/model/parse.py
+index be065d3..d30f843 100644
+--- a/src/model/parse.py
++++ b/src/model/parse.py
+@@ -1,13 +1,12 @@
+ from .unirig_ar import UniRigAR
+-from .unirig_skin import UniRigSkin
+ 
+ from .spec import ModelSpec
+ 
+ def get_model(**kwargs) -> ModelSpec:
+-    MAP = {
+-        'unirig_ar': UniRigAR,
+-        'unirig_skin': UniRigSkin,
+-    }
++    MAP = {'unirig_ar': UniRigAR}
++    if kwargs['__target__'] == 'unirig_skin':  # xpu port: lazy import, skin deps optional
++        from .unirig_skin import UniRigSkin
++        MAP['unirig_skin'] = UniRigSkin
+     __target__ = kwargs['__target__']
+     del kwargs['__target__']
+     assert __target__ in MAP, f"expect: [{','.join(MAP.keys())}], found: {__target__}"
+diff --git a/src/model/parse_encoder.py b/src/model/parse_encoder.py
+index 8d51f0f..b3dfe67 100644
+--- a/src/model/parse_encoder.py
++++ b/src/model/parse_encoder.py
+@@ -4,8 +4,13 @@ from .michelangelo.get_model import get_encoder as get_encoder_michelangelo
+ from .michelangelo.get_model import AlignedShapeLatentPerceiver
+ from .michelangelo.get_model import get_encoder_simplified as get_encoder_michelangelo_encoder
+ from .michelangelo.get_model import ShapeAsLatentPerceiverEncoder
+-from .pointcept.models.PTv3Object import get_encoder as get_encoder_ptv3obj
+-from .pointcept.models.PTv3Object import PointTransformerV3Object
++try:
++    from .pointcept.models.PTv3Object import get_encoder as get_encoder_ptv3obj
++    from .pointcept.models.PTv3Object import PointTransformerV3Object
++except ImportError as _e:  # xpu port: spconv/torch_scatter optional for skeleton-only runs
++    _PTV3_ERR = _e
++    class PointTransformerV3Object: pass
++    def get_encoder_ptv3obj(**kw): raise _PTV3_ERR
+ 
+ @dataclass(frozen=True)
+ class _MAP_MESH_ENCODER:
+diff --git a/src/model/pointcept/models/PTv3Object.py b/src/model/pointcept/models/PTv3Object.py
+index 5006353..87cc0e2 100644
+--- a/src/model/pointcept/models/PTv3Object.py
++++ b/src/model/pointcept/models/PTv3Object.py
+@@ -3,8 +3,14 @@ from addict import Dict
+ import math
+ import torch
+ import torch.nn as nn
+-import spconv.pytorch as spconv
+-import torch_scatter
++try:
++    import spconv.pytorch as spconv
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import spconv
++try:
++    import torch_scatter
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import torch_scatter
+ from timm.models.layers import DropPath
+ from typing import Union
+ from einops import rearrange
+diff --git a/src/model/pointcept/models/modules.py b/src/model/pointcept/models/modules.py
+index 2fb7763..b1e3269 100644
+--- a/src/model/pointcept/models/modules.py
++++ b/src/model/pointcept/models/modules.py
+@@ -1,6 +1,9 @@
+ import sys
+ import torch.nn as nn
+-import spconv.pytorch as spconv
++try:
++    import spconv.pytorch as spconv
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import spconv
+ from collections import OrderedDict
+ from .utils.structure import Point
+ 
+diff --git a/src/model/pointcept/models/utils/structure.py b/src/model/pointcept/models/utils/structure.py
+index afef3d7..e66cdc6 100644
+--- a/src/model/pointcept/models/utils/structure.py
++++ b/src/model/pointcept/models/utils/structure.py
+@@ -1,5 +1,8 @@
+ import torch
+-import spconv.pytorch as spconv
++try:
++    import spconv.pytorch as spconv
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import spconv
+ 
+ try:
+     import ocnn
+@@ -9,7 +12,10 @@ from addict import Dict
+ 
+ from .serialization import encode, decode
+ from ..utils import offset2batch, batch2offset
+-import torch_scatter
++try:
++    import torch_scatter
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import torch_scatter
+ 
+ class Point(Dict):
+     """
+diff --git a/src/model/unirig_skin.py b/src/model/unirig_skin.py
+index bade115..ee134bf 100644
+--- a/src/model/unirig_skin.py
++++ b/src/model/unirig_skin.py
+@@ -6,8 +6,14 @@ from torch.nn.functional import pad
+ from typing import Dict, List
+ from transformers import AutoModelForCausalLM, AutoConfig
+ import math
+-import torch_scatter
+-from flash_attn.modules.mha import MHA
++try:
++    import torch_scatter
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import torch_scatter
++try:
++    from flash_attn.modules.mha import MHA
++except ImportError:  # xpu port: pure-torch fallback
++    from src.xpu_compat import MHA
+ 
+ from .spec import ModelSpec, ModelInput
+ from .parse_encoder import MAP_MESH_ENCODER, get_mesh_encoder
+@@ -367,7 +373,7 @@ class UniRigSkin(ModelSpec):
+             }
+             if not self.training:
+                 # must cast to float32 to avoid sparse-conv precision bugs
+-                with torch.autocast(device_type='cuda', dtype=torch.float32):
++                with torch.autocast(device_type=('xpu' if __import__('os').environ.get('UNIRIG_XPU')=='1' else 'cuda'), dtype=torch.float32):
+                     mesh_feat = self.mesh_encoder(ptv3_input).feat
+                     mesh_feat = self.feat_map(mesh_feat).view(B, N, self.feat_dim)
+             else:
+@@ -426,7 +432,7 @@ class UniRigSkin(ModelSpec):
+                 input_features = attn_weight[i, :, :num_bones[i], :].reshape(-1, attn_weight.shape[-1])
+                 
+                 if self.training:
+-                    with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
++                    with torch.autocast(device_type=('xpu' if __import__('os').environ.get('UNIRIG_XPU')=='1' else 'cuda'), dtype=torch.bfloat16):
+                         pred = self.skinweight_pred(input_features).reshape(cur_N, num_bones[i])
+                         skin_pred[i, :, :num_bones[i]] = F.softmax(pred)
+                 else:
+diff --git a/src/xpu_compat.py b/src/xpu_compat.py
+new file mode 100644
+index 0000000..8adfdbb
+--- /dev/null
++++ b/src/xpu_compat.py
+@@ -0,0 +1,127 @@
++# Pure-PyTorch stand-ins for CUDA-only ext ops. Device-agnostic (XPU/CPU).
++import torch
++
++def fps(pos, batch, ratio=0.5, random_start=False):
++    """torch_cluster.fps equivalent: returns global indices, per-batch ceil(ratio*n) samples."""
++    out = []
++    for b in torch.unique(batch, sorted=True):
++        sel = (batch == b).nonzero(as_tuple=True)[0]
++        p = pos[sel]
++        n = p.shape[0]
++        k = int(torch.ceil(torch.tensor(n * ratio)).item())
++        idx = torch.empty(k, dtype=torch.long, device=pos.device)
++        dist = torch.full((n,), float('inf'), device=pos.device, dtype=p.dtype)
++        cur = torch.randint(n, (1,), device=pos.device)[0] if random_start else torch.tensor(0, device=pos.device)
++        for i in range(k):
++            idx[i] = cur
++            d = ((p - p[cur]) ** 2).sum(-1)
++            dist = torch.minimum(dist, d)
++            cur = torch.argmax(dist)
++        out.append(sel[idx])
++    return torch.cat(out)
++
++
++# ---- torch_scatter.segment_csr stand-in ----
++def segment_csr(src, indptr, reduce="sum"):
++    lengths = indptr[1:] - indptr[:-1]
++    nseg = lengths.shape[0]
++    seg = torch.repeat_interleave(torch.arange(nseg, device=src.device), lengths)
++    idx = seg.view(-1, *([1] * (src.dim() - 1))).expand_as(src)
++    red = {"min": "amin", "max": "amax", "mean": "mean", "sum": "sum", "add": "sum"}[reduce]
++    out = torch.zeros((nseg,) + tuple(src.shape[1:]), dtype=src.dtype, device=src.device)
++    return out.scatter_reduce(0, idx, src, reduce=red, include_self=False)
++
++class _TorchScatterNS:
++    segment_csr = staticmethod(segment_csr)
++torch_scatter = _TorchScatterNS()
++
++
++# ---- spconv stand-in: SparseConvTensor + submanifold SubMConv3d (pure torch, any device) ----
++import torch.nn as nn
++
++class SparseConvTensor:
++    def __init__(self, features, indices, spatial_shape, batch_size, _cache=None):
++        self.features = features
++        self.indices = indices
++        self.spatial_shape = spatial_shape
++        self.batch_size = batch_size
++        self._cache = {} if _cache is None else _cache   # neighbour maps shared across replace_feature
++    def replace_feature(self, feat):
++        return SparseConvTensor(feat, self.indices, self.spatial_shape, self.batch_size, self._cache)
++
++class SubMConv3d(nn.Module):
++    """Submanifold conv, spconv-2 weight layout (out, kD, kH, kW, in); correlation semantics like dense Conv3d."""
++    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=0, dilation=1,
++                 bias=True, indice_key=None, **kw):
++        super().__init__()
++        k = kernel_size if isinstance(kernel_size, int) else kernel_size[0]
++        self.k = k
++        self.weight = nn.Parameter(torch.zeros(out_channels, k, k, k, in_channels))
++        self.bias = nn.Parameter(torch.zeros(out_channels)) if bias else None
++
++    def _nbr(self, t):
++        key = ("nbr", self.k)
++        if key in t._cache:
++            return t._cache[key]
++        idx = t.indices.long()
++        r = self.k // 2
++        S = [int(s) + 2 * r + 2 for s in t.spatial_shape]
++        def h(b, x, y, z):
++            return ((b * S[0] + x + r) * S[1] + y + r) * S[2] + z + r
++        keys = h(idx[:, 0], idx[:, 1], idx[:, 2], idx[:, 3])
++        sk, perm = torch.sort(keys)
++        maps = []
++        rng = range(-r, r + 1)
++        for dx in rng:
++            for dy in rng:
++                for dz in rng:
++                    q = h(idx[:, 0], idx[:, 1] + dx, idx[:, 2] + dy, idx[:, 3] + dz)
++                    pos = torch.searchsorted(sk, q).clamp_(max=sk.numel() - 1)
++                    hit = sk[pos] == q
++                    src = perm[pos][hit]
++                    dst = hit.nonzero(as_tuple=True)[0]
++                    maps.append((dst, src))
++        t._cache[key] = maps
++        return maps
++
++    def forward(self, t):
++        f = t.features
++        W = self.weight.reshape(self.weight.shape[0], -1, self.weight.shape[-1])  # (out, k^3, in)
++        out = torch.zeros(f.shape[0], W.shape[0], dtype=f.dtype, device=f.device)
++        for o, (dst, src) in enumerate(self._nbr(t)):
++            if dst.numel():
++                out.index_add_(0, dst, f[src] @ W[:, o, :].t().to(f.dtype))
++        if self.bias is not None:
++            out = out + self.bias.to(f.dtype)
++        return t.replace_feature(out)
++
++class _SpconvModulesNS:
++    @staticmethod
++    def is_spconv_module(m):
++        return isinstance(m, SubMConv3d)
++
++class _SpconvNS:
++    SparseConvTensor = SparseConvTensor
++    SubMConv3d = SubMConv3d
++    modules = _SpconvModulesNS()
++spconv = _SpconvNS()
++
++
++# ---- flash_attn.modules.mha.MHA (cross_attn=True) stand-in, same param names ----
++import torch.nn.functional as F
++class MHA(nn.Module):
++    def __init__(self, embed_dim, num_heads, cross_attn=False, qkv_proj_bias=True, out_proj_bias=True, **kw):
++        super().__init__()
++        assert cross_attn, "compat MHA only implements cross_attn=True"
++        self.h = num_heads
++        self.d = embed_dim // num_heads
++        self.Wq = nn.Linear(embed_dim, embed_dim, bias=qkv_proj_bias)
++        self.Wkv = nn.Linear(embed_dim, 2 * embed_dim, bias=qkv_proj_bias)
++        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=out_proj_bias)
++    def forward(self, x, x_kv=None, **kw):
++        B, Nq, C = x.shape
++        q = self.Wq(x).view(B, Nq, self.h, self.d).transpose(1, 2)
++        kv = self.Wkv(x_kv).view(B, x_kv.shape[1], 2, self.h, self.d)   # flash layout: (two h d)
++        k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
++        o = F.scaled_dot_product_attention(q, k, v)
++        return self.out_proj(o.transpose(1, 2).reshape(B, Nq, C))
+diff --git a/xpu_accel.py b/xpu_accel.py
+new file mode 100644
+index 0000000..821b200
+--- /dev/null
++++ b/xpu_accel.py
+@@ -0,0 +1,17 @@
++# Minimal Lightning accelerator for Intel XPU
++import torch
++from lightning.pytorch.accelerators import Accelerator
++class XPUAccelerator(Accelerator):
++    def setup_device(self, device): torch.xpu.set_device(device)
++    def teardown(self): pass
++    @staticmethod
++    def parse_devices(devices): return [0]
++    @staticmethod
++    def get_parallel_devices(devices): return [torch.device("xpu", 0)]
++    @staticmethod
++    def auto_device_count(): return torch.xpu.device_count()
++    @staticmethod
++    def is_available(): return torch.xpu.is_available()
++    def get_device_stats(self, device): return {}
++    @classmethod
++    def name(cls): return "xpu"

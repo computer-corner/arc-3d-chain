@@ -1,0 +1,18 @@
+# upstream checkouts, weights, environments and outputs never go in this repository
+third_party/
+models/
+env/
+.venv/
+out/
+experiments/
+__pycache__/
+*.pyc
+*.glb
+*.fbx
+*.ply
+*.pt
+*.ckpt
+*.safetensors
+*.log
+HANDOFF.md
+SCRUB-REPORT.md
